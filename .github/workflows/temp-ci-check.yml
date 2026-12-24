@@ -2,6 +2,8 @@ name: temp-ci-check
 
 on:
   workflow_dispatch:
+  push:
+    branches: [ "temp/fundable-212-ci-check" ]
 
 jobs:
   generate-and-check:
