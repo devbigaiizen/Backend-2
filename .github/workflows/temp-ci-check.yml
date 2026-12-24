@@ -1,0 +1,102 @@
+name: temp-ci-check
+
+on:
+  workflow_dispatch:
+
+jobs:
+  generate-and-check:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: test_db
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d test_db"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      DATABASE_HOST: localhost
+      DATABASE_PORT: "5432"
+      DATABASE_USERNAME: postgres
+      DATABASE_PASSWORD: postgres
+      DATABASE_NAME: test_db
+      DATABASE_URL: postgres://postgres:postgres@localhost:5432/test_db
+      INDEXER_DATABASE_HOST: localhost
+      INDEXER_DATABASE_PORT: "5432"
+      INDEXER_DATABASE_USERNAME: postgres
+      INDEXER_DATABASE_PASSWORD: postgres
+      INDEXER_DATABASE_NAME: test_db
+      INDEXER_DATABASE_URL: postgres://postgres:postgres@localhost:5432/test_db
+      RUN_POSTGRES_INTEGRATION_TESTS: "true"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.3.8"
+      - name: Probe tsx env-file-if-exists
+        continue-on-error: true
+        run: |
+          printf 'console.log(process.env.PROBE_X || "unset")\n' > /tmp/probe.ts
+          bun install --ignore-scripts || true
+          PROBE_X=from-env ./node_modules/.bin/tsx --env-file-if-exists=.env /tmp/probe.ts
+      - name: Regenerate lockfile
+        id: regen
+        continue-on-error: true
+        run: |
+          rm -rf node_modules
+          bun install
+          echo "regen exit ok"
+          git diff --stat
+          wc -c bun.lock
+      - name: Upload regenerated bun.lock
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: regenerated-bun-lock
+          path: bun.lock
+          if-no-files-found: error
+      - name: Frozen install from regenerated lockfile
+        continue-on-error: true
+        run: |
+          rm -rf node_modules
+          bun install --frozen-lockfile
+      - name: Backend type-check
+        continue-on-error: true
+        run: bun run type-check 2>&1 | tee /tmp/tsc.log; echo "tsc pipe status ${PIPESTATUS[0]}"; grep -c "error TS" /tmp/tsc.log || true; grep -oE "^[^ (]+\([0-9]+,[0-9]+\): error TS[0-9]+" /tmp/tsc.log | sort | uniq -c | sort -rn | head -60
+      - name: Backend lint as CI runs it
+        continue-on-error: true
+        run: bun run lint; echo "lint exit $?"; git diff --stat
+      - name: Backend build
+        continue-on-error: true
+        run: bun run build
+      - name: Token tests
+        continue-on-error: true
+        run: node --import tsx --test src/config/tokens.test.ts src/components/v1/tokens/*.test.ts 2>&1 | tail -40
+      - name: Backend migrations run revert run
+        continue-on-error: true
+        run: |
+          bun run migration:run; echo "migration run1 exit $?"
+          bun run migration:revert; echo "migration revert exit $?"
+          bun run migration:run; echo "migration run2 exit $?"
+      - name: Indexer migration script as CI calls it
+        continue-on-error: true
+        run: bun run indexer:migration:run; echo "indexer migration exit $?"
+      - name: Indexer type-check lint build test
+        continue-on-error: true
+        run: |
+          bun run indexer:type-check; echo "indexer type-check exit $?"
+          bun run indexer:lint; echo "indexer lint exit $?"
+          bun run indexer:build; echo "indexer build exit $?"
+          bun run indexer:test; echo "indexer test exit $?"
+      - name: Backend integration tests
+        continue-on-error: true
+        env:
+          INTEGRATION_TEST: "true"
+          TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/test_db
+        run: bun run test:integration 2>&1 | tail -60
